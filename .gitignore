@@ -1,0 +1,22 @@
+# secrets
+.env
+.streamlit/secrets.toml
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+
+# local runtime data
+.cache/
+data/*.sqlite
+data/*.sqlite-*
+
+# assessment material must never be committed
+*.pdf
+*.png
+!docs/*.png
+
+.DS_Store
