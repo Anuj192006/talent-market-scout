@@ -1,0 +1,44 @@
+"""The graph state: one typed dictionary that every node reads from and writes to.
+
+Fields with ``Annotated[..., reducer]`` are *accumulated* across nodes (and across parallel
+branches); every other field is simply overwritten by the last node that returns it.
+"""
+
+from __future__ import annotations
+
+import operator
+from typing import Annotated, Optional, TypedDict
+
+from langchain_core.messages import AnyMessage
+from langgraph.graph.message import add_messages
+
+from .models import QA, FetchRecord, HiringRequest, Posting, SearchPlan
+
+
+class ScoutState(TypedDict, total=False):
+    # ---- input ------------------------------------------------------------------
+    raw_request: str  # the hiring request exactly as the user typed it
+    auto_approve_plan: bool  # skip the plan-approval pause (CLI flag / tests)
+
+    # ---- intake & clarification (human-in-the-loop #1) -------------------------------
+    request: Optional[HiringRequest]  # current interpretation of the request
+    pending_questions: list[str]  # questions to show at the next pause (empty = clear)
+    clarification_rounds: int  # how many times we have paused to ask (max 2)
+    qa_log: Annotated[list[QA], operator.add]  # every question asked + answer given
+    assumptions: list[str]  # interpretations made without asking (owned by intake)
+
+    # ---- search plan (human-in-the-loop #2) -----------------------------------------
+    search_plan: Optional[SearchPlan]  # what to search for; the user may edit it
+
+    # ---- fetching ---------------------------------------------------------------------
+    messages: Annotated[list[AnyMessage], add_messages]  # fetch agent's tool-calling scratchpad
+    fetch_attempt: int  # 0 = first search, 1-2 = broadened retries
+    fetch_turns: int  # tool-calling turns in the current attempt (bounded)
+    raw_postings: Annotated[list[Posting], operator.add]  # everything any tool call returned
+    fetch_log: Annotated[list[FetchRecord], operator.add]  # audit trail of every API call
+    postings: list[Posting]  # deduplicated postings (rebuilt after each fetch)
+    relevant_count: int  # postings whose title matches the plan; drives "enough postings?"
+
+    # ---- output -----------------------------------------------------------------------
+    notes: Annotated[list[str], operator.add]  # warnings and decisions for the run notes
+    brief_markdown: str
