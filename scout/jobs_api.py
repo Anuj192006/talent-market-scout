@@ -78,39 +78,22 @@ def _to_posting(raw: dict, matched_query: str) -> Posting:
     )
 
 
-def search_adzuna(
-    what: str,
-    where: str,
-    country_code: str,
-    max_days_old: int = 30,
-    page: int = 1,
-    title_only: bool = True,
-) -> SearchResult:
-    """Fetch one page (up to 50) of postings. Raises ``JobsAPIError`` on any failure."""
+def _request(country_code: str, page: int, params: dict) -> tuple[dict, bool]:
+    """One guarded Adzuna request: cache -> daily cap -> spacing -> HTTP -> bounded retries.
+
+    Returns (json, from_cache). Raises ``JobsAPIError`` on any failure.
+    """
     country_code = (country_code or "").lower()
     if country_code not in ADZUNA_COUNTRIES:
         raise JobsAPIError("bad_request", f"Country '{country_code}' is not covered by Adzuna.")
     if not (settings.adzuna_app_id and settings.adzuna_app_key):
         raise JobsAPIError("config", "ADZUNA_APP_ID / ADZUNA_APP_KEY are not set.")
 
-    params = {
-        # title_only matches the keywords against the job title, not the whole ad text,
-        # which removes most noise ("Software Engineer" otherwise returns Program Managers).
-        ("title_only" if title_only else "what"): what,
-        "where": where,
-        "max_days_old": max_days_old,
-        "results_per_page": RESULTS_PER_PAGE,
-        "sort_by": "date",
-        "content-type": "application/json",
-    }
+    params = {**params, "content-type": "application/json"}
     cache_key = DiskCache.make_key("adzuna", {"country": country_code, "page": page, **params})
     cached = _cache.get(cache_key, max_age_s=settings.adzuna_cache_ttl_s)
     if cached is not None:
-        return SearchResult(
-            postings=[_to_posting(r, what) for r in cached.get("results", [])],
-            total_available=cached.get("count"),
-            from_cache=True,
-        )
+        return cached, True
     if settings.offline:
         raise JobsAPIError("offline", "Offline mode: this query is not in the local cache.")
 
@@ -134,11 +117,7 @@ def search_adzuna(
             if resp.status_code == 200:
                 data = resp.json()
                 _cache.set(cache_key, data)
-                return SearchResult(
-                    postings=[_to_posting(r, what) for r in data.get("results", [])],
-                    total_available=data.get("count"),
-                    from_cache=False,
-                )
+                return data, False
             if resp.status_code in (401, 403):
                 raise JobsAPIError("auth", "Adzuna rejected the credentials.")
             if resp.status_code == 400:
@@ -155,3 +134,55 @@ def search_adzuna(
 
     assert last_error is not None
     raise last_error
+
+
+def search_adzuna(
+    what: str,
+    where: str,
+    country_code: str,
+    max_days_old: int = 30,
+    page: int = 1,
+    title_only: bool = True,
+) -> SearchResult:
+    """Fetch one page (up to 50) of postings."""
+    params = {
+        # title_only matches the keywords against the job title, not the whole ad text,
+        # which removes most noise ("Software Engineer" otherwise returns Program Managers).
+        ("title_only" if title_only else "what"): what,
+        "where": where,
+        "max_days_old": max_days_old,
+        "results_per_page": RESULTS_PER_PAGE,
+        "sort_by": "date",
+    }
+    data, from_cache = _request(country_code, page, params)
+    return SearchResult(
+        postings=[_to_posting(r, what) for r in data.get("results", [])],
+        total_available=data.get("count"),
+        from_cache=from_cache,
+    )
+
+
+@dataclass
+class SkillCount:
+    total: int  # ads with this title whose FULL text mentions the skill (Adzuna counts server-side)
+    sample_ids: list[str]  # ids of up to 50 of those ads: the evidence
+    from_cache: bool
+
+
+def count_skill_mentions(title: str, skill: str, where: str, country_code: str, max_days_old: int) -> SkillCount:
+    """How many ads with ``title`` in their title mention ``skill`` anywhere in the full ad text.
+
+    Adzuna returns only a ~500 character snippet per ad, but its search runs over the whole ad,
+    so this count sees requirements that the snippet cuts off.
+    """
+    params = {
+        "title_only": title,
+        "what_phrase": skill,
+        "where": where,
+        "max_days_old": max_days_old,
+        "results_per_page": RESULTS_PER_PAGE,
+        "sort_by": "date",
+    }
+    data, from_cache = _request(country_code, 1, params)
+    return SkillCount(total=int(data.get("count") or 0),
+                      sample_ids=[str(r.get("id")) for r in data.get("results", [])], from_cache=from_cache)
