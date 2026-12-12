@@ -6,10 +6,12 @@ import pytest
 from langchain_core.messages import AIMessage
 from langgraph.types import Command
 
-from scout import llm, tools
+from scout import jobs_api, llm, tools
+from scout.config import settings
 from scout.graph import build_graph
 from scout.jobs_api import JobsAPIError, SearchResult
-from scout.models import HiringRequest, IntakeAssessment, Posting, SearchPlan
+from scout.brief import BriefNarrative
+from scout.models import BatchAnalysis, HiringRequest, IntakeAssessment, Posting, PostingAnalysis, SearchPlan
 
 
 def make_postings(n: int, title: str = "Data Analyst", start: int = 0) -> list[Posting]:
@@ -23,7 +25,7 @@ def fake_llm(monkeypatch):
     searches every title variant in its first turn and then stops."""
     calls = {"structured": [], "tools": 0}
 
-    def structured(schema, messages, max_tokens=0):
+    def structured(schema, messages, max_tokens=0, **kwargs):
         text = str(messages[-1].content)  # the user turn only; system prompts contain examples
         calls["structured"].append(schema.__name__)
         if schema is IntakeAssessment:
@@ -36,7 +38,14 @@ def fake_llm(monkeypatch):
                 questions=["Which kind of engineer?", "Which city?"] if vague else [],
             )
         if schema is SearchPlan:
-            return SearchPlan(title_variants=["Data Analyst"], where="Bangalore", country_code="in")
+            return SearchPlan(title_variants=["Data Analyst"], where="Bangalore", country_code="in",
+                              expected_skills=["SQL", "Postgres"])
+        if schema is BatchAnalysis:
+            refs = [line.split(" | ")[0] for line in text.splitlines() if line.startswith("p")]
+            return BatchAnalysis(postings=[PostingAnalysis(ref=r, relevant=True, seniority="mid",
+                                                           skills=["sql", "Postgres"]) for r in refs])
+        if schema is BriefNarrative:
+            raise llm.LLMError("narrative unavailable in tests")  # exercises the template path
         raise AssertionError(schema)
 
     def with_tools(tool_list, messages, max_tokens=0):
@@ -50,6 +59,19 @@ def fake_llm(monkeypatch):
     monkeypatch.setattr(llm, "structured", structured)
     monkeypatch.setattr(llm, "with_tools", with_tools)
     return calls
+
+
+@pytest.fixture(autouse=True)
+def fake_skill_counts(monkeypatch):
+    """Full-text skill counts: SQL in 60% of ads, everything else in 20%."""
+    measured = []
+
+    def count(title, skill, where, country_code, max_days_old):
+        measured.append(skill)
+        return jobs_api.SkillCount(total=300 if skill == "SQL" else 100, sample_ids=["1", "2"], from_cache=False)
+
+    monkeypatch.setattr(jobs_api, "count_skill_mentions", count)
+    return measured
 
 
 def fake_search(monkeypatch, n_per_call: int):
@@ -80,6 +102,14 @@ def test_clear_request_goes_straight_through(fake_llm, monkeypatch):
     assert state["qa_log"] == []
     assert state["relevant_count"] == 60
     assert state["fetch_attempt"] == 0
+    brief = state["brief"]
+    assert brief.run_notes.relevant_postings == 60
+    assert {i.id for i in brief.insights} >= {"demand", "skills_core"}
+    assert brief.recommendations.lead_skills[:2] == ["SQL", "PostgreSQL"]  # "Postgres" merged; SQL most common
+    sql = next(k for k in state["facts"].skills if k.name == "SQL")
+    assert (sql.method, sql.postings, sql.base, sql.share) == ("full_text_count", 300, 500, 0.6)
+    assert brief.hiring_outlook.rating in {"Favourable", "Competitive", "Hard to fill"}
+    assert "# Talent market brief" in state["brief_markdown"]
 
 
 def test_ambiguous_request_pauses_and_resumes_on_same_thread(fake_llm, monkeypatch):
@@ -103,7 +133,8 @@ def test_too_few_postings_broadens_at_most_twice(fake_llm, monkeypatch):
     assert paused is None
     assert state["fetch_attempt"] == 2  # two broadened retries, then stop
     assert counter["calls"] == 3  # one fetch per attempt with this fake agent
-    assert sum("broadened" in n for n in state["notes"]) == 2
+    assert sum(n.startswith("Only") and "broadened the search" in n for n in state["notes"]) == 2
+    assert any(n.startswith("Continued with") for n in state["notes"])  # the brief says so
 
 
 def test_plan_approval_pause_accepts_edits(fake_llm, monkeypatch):
@@ -141,3 +172,38 @@ def test_llm_outage_falls_back_to_literal_request_and_plan_driven_fetch(monkeypa
     assert paused is None
     assert state["request"].role == "Data Analyst"
     assert "could not be mapped" in state["brief_markdown"]
+    assert state["brief"].insights[0].confidence == "Low"
+
+
+def test_more_than_200_postings_are_split_into_parallel_batches(fake_llm, monkeypatch):
+    fake_search(monkeypatch, 50)
+
+    def many_calls(tool_list, messages, max_tokens=0):  # agent asks for 5 pages at once
+        if any(isinstance(m, AIMessage) and m.tool_calls for m in messages):
+            return AIMessage(content="Done.")
+        return AIMessage(content="", tool_calls=[{
+            "name": "search_jobs", "id": f"c{i}",
+            "args": {"what": "Data Analyst", "where": "Bangalore", "country_code": "in", "page": i}}
+            for i in range(1, 5)])
+
+    monkeypatch.setattr(llm, "with_tools", many_calls)
+    graph, config = build_graph(), new_config()
+    state, _ = run(graph, {"raw_request": "Data Analyst, Bangalore", "auto_approve_plan": True}, config)
+    assert len(state["postings"]) == 200
+    assert len(state["batch_results"]) == 8  # 200 / batch size 25
+    assert {b.model for b in state["batch_results"]} == set(settings.batch_models)  # spread across models
+    assert state["brief"].run_notes.postings_analysed == 200
+
+
+def test_skill_measurement_degrades_when_api_budget_is_gone(fake_llm, monkeypatch):
+    fake_search(monkeypatch, 60)
+
+    def no_budget(*args, **kwargs):
+        raise JobsAPIError("budget", "Daily cap reached")
+
+    monkeypatch.setattr(jobs_api, "count_skill_mentions", no_budget)
+    graph, config = build_graph(), new_config()
+    state, _ = run(graph, {"raw_request": "Data Analyst, Bangalore", "auto_approve_plan": True}, config)
+    assert len(state["skill_checks"]) == 1  # stopped after the first refusal
+    assert all(k.method == "snippets" for k in state["facts"].skills)  # fell back to snippet counts
+    assert any("Stopped measuring skills" in w for w in state["brief"].run_notes.warnings)
