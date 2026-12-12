@@ -56,8 +56,11 @@ def _counter(model: str) -> DailyCounter:
 @lru_cache(maxsize=None)
 def chat_model(model: str, max_tokens: int) -> ChatGroq:
     kwargs = {}
+    # Reasoning tokens count against the per-minute budget, so keep them minimal.
     if model.startswith("openai/gpt-oss"):
-        kwargs["reasoning_effort"] = "low"  # reasoning tokens count against the per-minute budget
+        kwargs["reasoning_effort"] = "low"
+    elif model.startswith("qwen/qwen3"):
+        kwargs["reasoning_effort"] = "none"
     return ChatGroq(
         model=model,
         temperature=0,
@@ -87,15 +90,63 @@ def _settle(model: str, estimate: int, raw: AIMessage | None) -> None:
         _bucket(model).adjust(usage["total_tokens"] - estimate)
 
 
-def _models() -> list[str]:
-    models = [settings.primary_model]
-    if settings.fallback_model and settings.fallback_model != settings.primary_model:
-        models.append(settings.fallback_model)
-    return models
+def _models(preferred: str | None = None, fallbacks: Sequence[str] | None = None) -> list[str]:
+    """Models to try in order: the preferred one, the given fallbacks, then primary and fallback."""
+    order = [preferred, *(fallbacks or []), settings.primary_model, settings.fallback_model]
+    return list(dict.fromkeys(m for m in order if m))
 
 
-def structured(schema: type[T], messages: list[BaseMessage], max_tokens: int = 1500) -> T:
-    """Call the LLM and return a validated ``schema`` instance (never free text)."""
+# Groq rejects some outputs server-side (HTTP 400) instead of returning them: a tool call with
+# a garbled name, or JSON that fails the schema. These are malformed outputs, not outages, so
+# they are retried on the same model with the error shown, like a local parsing error.
+_GENERATION_ERRORS = ("failed_generation", "tool_use_failed", "does not match the expected schema",
+                      "tool call validation failed")
+
+
+def _is_generation_error(exc: Exception) -> bool:
+    text = str(exc)
+    return any(marker in text for marker in _GENERATION_ERRORS)
+
+
+def _structured_runnable(model: str, max_tokens: int, schema: type[BaseModel]):
+    """gpt-oss models support Groq's strict JSON-schema mode: constrained decoding guarantees
+    output that matches the schema. Other models use tool calling plus validation and retry."""
+    llm = chat_model(model, max_tokens)
+    if model.startswith("openai/gpt-oss"):
+        return llm.with_structured_output(schema, method="json_schema", strict=True, include_raw=True)
+    return llm.with_structured_output(schema, include_raw=True)
+
+
+def least_loaded(models: Sequence[str]) -> str:
+    """The model with the most per-minute token budget left right now (avoids waiting)."""
+    def available(m: str) -> float:
+        b = _bucket(m)
+        with b.lock:
+            b._refill()
+            return b.tokens
+    return max(models, key=available)
+
+
+def _short_generation_error(exc: Exception) -> str:
+    """The validation message from a Groq 400, without the (long) failed generation itself."""
+    text = str(exc)
+    marker = "'message': "
+    if marker in text:
+        text = text.split(marker, 1)[1]
+    return text.split("'failed_generation'")[0][:400]
+
+
+def structured(
+    schema: type[T],
+    messages: list[BaseMessage],
+    max_tokens: int = 1500,
+    model: str | None = None,
+    fallbacks: Sequence[str] | None = None,
+) -> T:
+    """Call the LLM and return a validated ``schema`` instance (never free text).
+
+    ``model`` picks the first model to try (used to spread parallel batches across models).
+    """
     cache_key = None
     if _llm_cache is not None:
         cache_key = DiskCache.make_key(
@@ -107,8 +158,8 @@ def structured(schema: type[T], messages: list[BaseMessage], max_tokens: int = 1
 
     schema_text = json.dumps(schema.model_json_schema())
     errors: list[str] = []
-    for model in _models():
-        runnable = chat_model(model, max_tokens).with_structured_output(schema, include_raw=True)
+    for model in _models(model, fallbacks):
+        runnable = _structured_runnable(model, max_tokens, schema)
         convo = list(messages)
         for attempt in range(1, PARSE_ATTEMPTS_PER_MODEL + 1):
             estimate = _estimate_tokens(convo, schema_text, max_tokens)
@@ -118,11 +169,14 @@ def structured(schema: type[T], messages: list[BaseMessage], max_tokens: int = 1
             except BudgetExceeded as exc:
                 errors.append(f"{model}: {exc}")
                 break  # this model is out of daily budget; try the next one
-            except Exception as exc:  # API error after the SDK's own retries
-                errors.append(f"{model}: {type(exc).__name__}: {str(exc)[:200]}")
-                log.warning("LLM call failed on %s: %s", model, exc)
-                break
-            _settle(model, estimate, result.get("raw"))
+            except Exception as exc:
+                if not _is_generation_error(exc):  # a real outage: move to the next model
+                    errors.append(f"{model}: {type(exc).__name__}: {str(exc)[:200]}")
+                    log.warning("LLM call failed on %s: %s", model, str(exc)[:300])
+                    break
+                result = {"parsed": None, "parsing_error": _short_generation_error(exc), "raw": None}
+            else:
+                _settle(model, estimate, result.get("raw"))
             parsed = result.get("parsed")
             if parsed is not None:
                 if cache_key:

@@ -37,6 +37,9 @@ Return a search plan:
 - where: the city or region exactly as a job board would understand it.
 - country_code: keep the given country code.
 - max_days_old: 30 unless the market is very small; target_postings: 100 by default.
+- expected_skills: up to 8 hard skills / tools employers typically require for this role, as
+  short standard names ("SQL", "Power BI", "Python"). They are only hypotheses: each one is
+  counted in real postings before it is reported.
 - rationale: one sentence."""
 
 
@@ -61,3 +64,35 @@ Broaden step by step, one level per retry:
 - Retry 2: widen the location to the surrounding state or region, or to the whole country
   (an empty `where` searches the whole country), and extend max_days_old to 90.
 Keep the same country_code and the same profession. Explain the change in `rationale`."""
+
+
+ANALYSE_SYSTEM = """You read short job-ad snippets for a labour-market analysis.
+
+For EVERY posting reference given, return one entry with:
+- ref: the reference exactly as given (p1, p2, ...).
+- relevant: true if the ad is for the target role - same profession, any seniority, any
+  specialisation within it. False for a different profession, a generic recruitment ad that names
+  no specific job, or a course / training / certification offer.
+- seniority: from the title or text (intern, entry, mid, senior, lead); "unknown" if not stated.
+- skills: concrete skills, tools and technologies the CANDIDATE is asked to have, written in the
+  title or text, using standard names ("PostgreSQL" not "Postgres", "Power BI" not "PowerBI").
+  At most 12. Ignore what the company does or sells ("an AI-driven company" is not a skill) and
+  generic phrases ("innovation", "digital solutions"). Never add skills that are not written;
+  an empty list is fine. Soft skills only if explicitly required.
+The snippets are truncated, so judge only what is written."""
+
+
+BRIEF_SYSTEM = """You write a talent-market brief for a recruitment client from pre-computed facts.
+
+Every number has already been computed from real job postings. Your job is wording only:
+- summary: 2-3 sentences on the market for this role and location, using the most decision-
+  relevant facts (volume, pay, skills, outlook).
+- insights: one entry per fact id you are given, rewriting its statement as a clear, specific
+  finding for a client. Keep its meaning.
+- recommended_title: the job title to advertise, chosen from the most common titles given.
+
+Strict rules: copy numbers exactly as they appear in the facts (same digits, same currency
+format). Never introduce a number, percentage, company or skill that is not in the facts.
+Qualitative words must match the numbers: "most" only above 50%, "strong" or "high" demand only
+if the outlook signals say demand is high. Mention a Low-confidence fact only with a caveat
+("based on few postings"). Do not change confidence levels. Be concrete and brief; no filler."""

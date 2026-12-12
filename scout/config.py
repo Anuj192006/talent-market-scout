@@ -47,12 +47,12 @@ class Settings:
     # Reasoning-heavy steps (intake, planning, the brief).
     primary_model: str = field(default_factory=lambda: os.getenv("SCOUT_PRIMARY_MODEL", "openai/gpt-oss-120b"))
     # Used when the primary model fails or returns malformed output.
-    fallback_model: str = field(default_factory=lambda: os.getenv("SCOUT_FALLBACK_MODEL", "qwen/qwen3.8-27b"))
+    fallback_model: str = field(default_factory=lambda: os.getenv("SCOUT_FALLBACK_MODEL", "openai/gpt-oss-20b"))
 
     # --- Groq free-tier protection -------------------------------------------
     # Groq free tier: 8,000 tokens/minute and 1,000 requests/day per model.
     # We budget below both so a run never trips the limit.
-    groq_tokens_per_minute: int = field(default_factory=lambda: _int("SCOUT_GROQ_TPM", 6500))
+    groq_tokens_per_minute: int = field(default_factory=lambda: _int("SCOUT_GROQ_TPM", 7000))
     groq_daily_request_cap: int = field(default_factory=lambda: _int("SCOUT_GROQ_DAILY_CAP", 400))
 
     # --- Adzuna free-tier protection -----------------------------------------
@@ -72,6 +72,16 @@ class Settings:
 
     # --- agent behaviour -----------------------------------------------------
     min_postings: int = field(default_factory=lambda: _int("SCOUT_MIN_POSTINGS", 25))
+    # Analysis: postings per LLM batch, the most postings analysed per run, and the models
+    # batches are spread across (each model has its own Groq rate limit, so this parallelises).
+    batch_size: int = field(default_factory=lambda: _int("SCOUT_BATCH_SIZE", 25))
+    max_analysed: int = field(default_factory=lambda: _int("SCOUT_MAX_ANALYSED", 300))
+    batch_models: tuple[str, ...] = field(default_factory=lambda: tuple(
+        m.strip() for m in os.getenv(
+            "SCOUT_BATCH_MODELS", "openai/gpt-oss-20b,qwen/qwen3.8-27b,openai/gpt-oss-120b"
+        ).split(",") if m.strip()
+    ))
+    skill_checks_per_run: int = field(default_factory=lambda: _int("SCOUT_SKILL_CHECKS", 8))
     max_fetch_retries: int = 2  # fixed by the spec: broaden at most twice
     max_clarification_rounds: int = 2
 

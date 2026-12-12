@@ -95,6 +95,12 @@ class SearchPlan(BaseModel):
     country_code: str = Field(description="Two-letter Adzuna country code.")
     max_days_old: int = Field(default=30, ge=1, le=90, description="Only postings newer than this many days.")
     target_postings: int = Field(default=100, ge=20, le=300, description="How many unique postings to aim for.")
+    expected_skills: list[str] = Field(
+        default_factory=list,
+        max_length=8,
+        description="Up to 8 hard skills or tools employers commonly require for this role. These are "
+        "hypotheses only: each is checked against real postings before it appears in the brief.",
+    )
     rationale: str = Field(default="", description="One sentence on why these titles and this location.")
 
 
@@ -130,5 +136,67 @@ class FetchRecord(BaseModel):
     returned: int = 0
     new_unique: int = 0
     total_available: Optional[int] = None
+    from_cache: bool = False
+    error: Optional[str] = None
+
+
+# --------------------------------------------------------------------------- analysis
+SeniorityTag = Literal["intern", "entry", "mid", "senior", "lead", "unknown"]
+
+
+class PostingAnalysis(BaseModel):
+    """LLM reading of one posting (inside a batch)."""
+
+    ref: str = Field(description="The posting reference exactly as given, e.g. 'p7'.")
+    relevant: bool = Field(
+        description="True if this ad is for the target role (same profession, any seniority). "
+        "False for a different profession, a generic recruiter ad, or a course/training offer."
+    )
+    # Free text on purpose: smaller models sometimes write "director" or "staff engineer" here,
+    # and one odd value must not fail the whole batch. Python maps it to a SeniorityTag.
+    seniority: str = Field(description="One of: intern, entry, mid, senior, lead, unknown ('unknown' if not stated).")
+    skills: list[str] = Field(
+        default_factory=list,
+        max_length=12,
+        description="Concrete skills, tools or technologies explicitly mentioned in the title or text, "
+        "using standard names (e.g. 'PostgreSQL', 'Power BI'). Do not guess skills that are not written.",
+    )
+
+
+class BatchAnalysis(BaseModel):
+    """LLM output for one batch: one entry per posting reference."""
+
+    postings: list[PostingAnalysis]
+
+
+class AnalysedPosting(BaseModel):
+    """Analysis of one posting after normalisation, keyed by the real posting id."""
+
+    id: str
+    relevant: bool
+    seniority: SeniorityTag = "unknown"
+    skills: list[str] = []
+    method: Literal["llm", "fallback"] = "llm"
+
+
+class BatchResult(BaseModel):
+    """What one parallel analysis branch returns."""
+
+    batch_id: int
+    model: Optional[str] = None
+    postings: list[AnalysedPosting]
+    fallback_count: int = 0  # postings the LLM skipped or could not analyse
+    error: Optional[str] = None
+
+
+class SkillCheck(BaseModel):
+    """A skill measured against the FULL text of real ads (Adzuna counts server-side)."""
+
+    skill: str
+    title: str  # the job-title search it was measured within
+    mentions: Optional[int] = None  # ads with that title whose full text mentions the skill
+    base: int  # all ads with that title in the same location and window
+    sample_ids: list[str] = []  # ids of up to 50 of the mentioning ads (evidence)
+    source: Literal["plan", "snippets"] = "plan"  # who proposed checking it
     from_cache: bool = False
     error: Optional[str] = None
