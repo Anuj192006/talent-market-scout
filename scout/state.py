@@ -12,7 +12,9 @@ from typing import Annotated, Optional, TypedDict
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 
-from .models import QA, FetchRecord, HiringRequest, Posting, SearchPlan
+from .brief import MarketBrief
+from .facts import MarketFacts
+from .models import QA, BatchResult, FetchRecord, HiringRequest, Posting, SearchPlan, SkillCheck
 
 
 class ScoutState(TypedDict, total=False):
@@ -39,6 +41,24 @@ class ScoutState(TypedDict, total=False):
     postings: list[Posting]  # deduplicated postings (rebuilt after each fetch)
     relevant_count: int  # postings whose title matches the plan; drives "enough postings?"
 
+    # ---- analysis (parallel batches via Send) -----------------------------------------
+    not_analysed: int  # fetched postings left out by the analysis cap
+    batch_results: Annotated[list[BatchResult], operator.add]  # merged from all parallel branches
+    skill_checks: list[SkillCheck]  # candidate skills counted in the full text of real ads
+    facts: Optional[MarketFacts]  # every number, confidence tag and the outlook (pure Python)
+
     # ---- output -----------------------------------------------------------------------
     notes: Annotated[list[str], operator.add]  # warnings and decisions for the run notes
-    brief_markdown: str
+    brief: Optional[MarketBrief]  # the structured brief (JSON)
+    brief_markdown: str  # the same brief rendered for people
+
+
+class BatchTask(TypedDict):
+    """Input of one parallel analysis branch (sent with the Send API, not the full state)."""
+
+    batch_id: int
+    postings: list[Posting]
+    role: str
+    location: str
+    variants: list[str]
+    model: Optional[str]

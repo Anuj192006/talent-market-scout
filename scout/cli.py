@@ -10,8 +10,10 @@ resumes the same thread with ``Command(resume=answer)``.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import uuid
+from pathlib import Path
 
 from langgraph.types import Command
 
@@ -72,11 +74,24 @@ def run(request: str, auto_approve: bool = False, thread_id: str | None = None) 
     return graph.get_state(config).values
 
 
+def save_outputs(state: dict, out_dir: Path) -> None:
+    """Write the brief as JSON and Markdown, plus the questions the agent asked."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    brief = state.get("brief")
+    if brief is not None:
+        (out_dir / "brief.json").write_text(brief.model_dump_json(indent=2))
+    (out_dir / "brief.md").write_text(state.get("brief_markdown", ""))
+    qa = [q.model_dump() for q in state.get("qa_log", [])]
+    (out_dir / "questions.json").write_text(json.dumps(qa, indent=2))
+    print(f"\nSaved brief.json, brief.md and questions.json to {out_dir}/")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Talent Market Scout")
     parser.add_argument("request", help='e.g. "Data Analyst, Bangalore"')
     parser.add_argument("--yes", action="store_true", help="auto-approve the search plan")
     parser.add_argument("--thread", help="thread id (defaults to a new one)")
+    parser.add_argument("--out", type=Path, help="folder to save brief.json / brief.md / questions.json")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
 
@@ -84,6 +99,8 @@ def main() -> None:
                         format="%(levelname)s %(name)s: %(message)s")
     state = run(args.request, auto_approve=args.yes, thread_id=args.thread)
     print("\n" + state.get("brief_markdown", "(no output)"))
+    if args.out:
+        save_outputs(state, args.out)
 
 
 if __name__ == "__main__":

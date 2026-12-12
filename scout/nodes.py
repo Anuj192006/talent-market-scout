@@ -6,19 +6,22 @@ import logging
 
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
-from langgraph.types import interrupt
+from langgraph.types import Send, interrupt
 
-from . import llm, prompts
+from . import analysis, llm, prompts
+from .brief import BriefNarrative, assemble_brief, facts_for_prompt
 from .config import settings
+from .facts import build_facts
 from .matching import fingerprint, title_matches
 from .models import ADZUNA_COUNTRIES, QA, HiringRequest, IntakeAssessment, Posting, SearchPlan
-from .state import ScoutState
+from .render import render_markdown
+from .state import BatchTask, ScoutState
 from .tools import search_jobs
 
 log = logging.getLogger(__name__)
 
 MAX_TOOL_CALLS_PER_TURN = 4
-MAX_FETCH_TURNS = 4
+MAX_FETCH_TURNS = 6  # the per-run API call cap still bounds the total
 
 
 # ============================================================================ 1. intake
@@ -69,7 +72,7 @@ def route_after_intake(state: ScoutState) -> str:
         return "clarify"
     request = state.get("request")
     if request is None or request.country_code not in ADZUNA_COUNTRIES:
-        return "report"  # nothing we can search; explain why instead of calling the API
+        return "aggregate"  # nothing we can search; explain why instead of calling the API
     return "plan_search"
 
 
@@ -201,9 +204,9 @@ def collect(state: ScoutState) -> dict:
 def route_after_collect(state: ScoutState) -> str:
     """Decision 2 - enough relevant postings? Otherwise broaden, at most twice."""
     if state.get("relevant_count", 0) >= settings.min_postings:
-        return "report"
+        return "prepare_analysis"
     if state.get("fetch_attempt", 0) >= settings.max_fetch_retries:
-        return "report"  # retries used up: continue with what we have and say so
+        return "prepare_analysis"  # retries used up: continue with what we have and say so
     return "broaden"
 
 
@@ -231,16 +234,98 @@ def broaden(state: ScoutState) -> dict:
     }
 
 
-# ============================================================================ 5. report (Day 1 stub)
-def report(state: ScoutState) -> dict:
-    """Temporary end of the graph: summarise what was fetched. Replaced by analysis + brief."""
-    request = state.get("request")
-    postings = state.get("postings", [])
-    lines = [f"# Fetch summary: {request.role if request else '?'} - {request.location if request else '?'}", ""]
-    if request is None or request.country_code not in ADZUNA_COUNTRIES:
-        lines.append("The location could not be mapped to a country the jobs database covers.")
-    lines.append(f"- Unique postings: {len(postings)}; title-relevant: {state.get('relevant_count', 0)}")
-    lines.append(f"- API calls: {len(state.get('fetch_log', []))}; fetch attempts: {state.get('fetch_attempt', 0) + 1}")
-    for n in state.get("notes", []):
-        lines.append(f"- Note: {n}")
-    return {"brief_markdown": "\n".join(lines)}
+# ============================================================================ 5. analyse (parallel)
+def _to_analyse(state: ScoutState):
+    plan, request = state["search_plan"], state["request"]
+    return analysis.select_for_analysis(state.get("postings", []), plan.title_variants + [request.role])
+
+
+def prepare_analysis(state: ScoutState) -> dict:
+    """Record how many postings the analysis cap leaves out and why the fetch loop stopped."""
+    _, left_out = _to_analyse(state)
+    notes = []
+    if state.get("relevant_count", 0) < settings.min_postings:
+        notes.append(f"Continued with {state.get('relevant_count', 0)} title-relevant postings after "
+                     f"{state.get('fetch_attempt', 0)} broadened retries (minimum wanted: {settings.min_postings}).")
+    return {"not_analysed": left_out, "notes": notes}
+
+
+def dispatch_batches(state: ScoutState):
+    """Fan out: one ``Send`` per LLM batch, plus the skill-measurement branch, all in parallel.
+
+    Each model has its own Groq rate limit, so batch i goes to model i mod N first. Skill
+    measurement only calls Adzuna, so its waits overlap with the LLM batches.
+    """
+    postings, _ = _to_analyse(state)
+    if not postings:
+        return "aggregate"
+    plan, request = state["search_plan"], state["request"]
+    models = settings.batch_models or (None,)
+    return [
+        Send("analyse_batch", BatchTask(batch_id=i, postings=batch, role=request.role,
+                                        location=plan.where or request.location,
+                                        variants=plan.title_variants + [request.role],
+                                        model=models[i % len(models)]))
+        for i, batch in enumerate(analysis.make_batches(postings))
+    ] + ["measure_skills"]
+
+
+def analyse_batch(task: BatchTask) -> dict:
+    result = analysis.analyse_batch(task["batch_id"], task["postings"], task["role"], task["location"],
+                                    task["variants"], task["model"])
+    return {"batch_results": [result]}
+
+
+def measure_skills(state: ScoutState) -> dict:
+    """Parallel branch: check candidate skills against the full text of real ads.
+
+    Snippets are cut at ~500 characters, so counting skills in them undercounts badly. The
+    planner's expected skills and the snippet skills are only candidates; the shares reported
+    come from Adzuna's own full-text counts.
+    """
+    checks, notes = analysis.measure_skills(state["search_plan"], state.get("postings", []),
+                                            state.get("fetch_log", []))
+    return {"skill_checks": checks, "notes": notes}
+
+
+def aggregate(state: ScoutState) -> dict:
+    """Merge every batch and compute all numbers, confidence tags and the outlook (no LLM)."""
+    request = state["request"]
+    notes = []
+    if request.country_code not in ADZUNA_COUNTRIES:
+        notes.append(f"'{request.location}' could not be mapped to a country the jobs API covers "
+                     f"({', '.join(sorted(ADZUNA_COUNTRIES))}), so no postings were fetched.")
+    failed = [b for b in state.get("batch_results", []) if b.error]
+    if failed:
+        notes.append(f"{len(failed)} analysis batch(es) fell back to rules after LLM errors.")
+    facts = build_facts(request, state.get("search_plan"), state.get("postings", []),
+                        state.get("batch_results", []), state.get("fetch_log", []),
+                        state.get("not_analysed", 0), state.get("skill_checks", []))
+    return {"facts": facts, "notes": notes}
+
+
+# ============================================================================ 6. brief
+def write_brief(state: ScoutState) -> dict:
+    """LLM writes the wording; Python assembles the brief and checks every number."""
+    facts = state["facts"]
+    narrative = None
+    warnings = list(state.get("notes", []))
+    if facts.relevant:
+        try:
+            narrative = llm.structured(
+                BriefNarrative,
+                [SystemMessage(prompts.BRIEF_SYSTEM),
+                 HumanMessage(facts_for_prompt(facts) + "\nWrite one insight for each fact id above.")],
+                max_tokens=1800,
+                model=llm.least_loaded([settings.primary_model, settings.fallback_model]),
+            )
+        except llm.LLMError as exc:
+            warnings.append(f"The brief was written from templates because the language model failed ({str(exc)[:120]}).")
+
+    relevant_ids = {a.id for b in state.get("batch_results", []) for a in b.postings if a.relevant}
+    brief = assemble_brief(
+        facts, narrative, state["raw_request"], state.get("request"), state.get("qa_log", []),
+        state.get("assumptions", []), state.get("search_plan"), state.get("fetch_attempt", 0) + 1,
+        state.get("fetch_log", []), [p for p in state.get("postings", []) if p.id in relevant_ids], warnings,
+    )
+    return {"brief": brief, "brief_markdown": render_markdown(brief)}
