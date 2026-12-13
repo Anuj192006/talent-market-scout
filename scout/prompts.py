@@ -71,9 +71,11 @@ ANALYSE_SYSTEM = """You read short job-ad snippets for a labour-market analysis.
 
 For EVERY posting reference given, return one entry with:
 - ref: the reference exactly as given (p1, p2, ...).
-- relevant: true if the ad is for the target role - same profession, any seniority, any
-  specialisation within it. False for a different profession, a generic recruitment ad that names
-  no specific job, or a course / training / certification offer.
+- relevant: true if the ad is for the target role - same profession, any seniority (junior to
+  lead / principal), any specialisation within it. False for a different profession, for a
+  people-management post over that profession ("Data Engineering Manager", "Head of Data",
+  "Director of Engineering") unless the target role is itself a manager role, for a generic
+  recruitment ad that names no specific job, and for a course / training / certification offer.
 - seniority: from the title or text (intern, entry, mid, senior, lead); "unknown" if not stated.
 - skills: concrete skills, tools and technologies the CANDIDATE is asked to have, written in the
   title or text, using standard names ("PostgreSQL" not "Postgres", "Power BI" not "PowerBI").

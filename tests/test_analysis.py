@@ -145,3 +145,15 @@ def test_generic_terms_are_never_measured():
                       expected_skills=["Python", "Testing", "AI", "Java", "R"])
     names = [n for n, _ in skill_candidates(plan, [], limit=8)]
     assert names == ["Python", "Java"]
+
+
+def test_cross_posted_ad_with_identical_pay_is_one_posting():
+    from scout.matching import pay_fingerprint
+    from scout.models import Posting
+
+    a = Posting(id="1", title="Data Engineer", company="TXP", location="London",
+                salary_min=111280, salary_max=111540)
+    b = a.model_copy(update={"id": "2", "company": "TXP Technology x People"})
+    c = a.model_copy(update={"id": "3", "salary_is_predicted": True})  # estimates never merge
+    assert pay_fingerprint(a) == pay_fingerprint(b)
+    assert pay_fingerprint(c) is None

@@ -30,3 +30,12 @@ def title_matches(title: str, variants: list[str]) -> bool:
 def fingerprint(p: Posting) -> tuple[str, str, str]:
     """Identity of an ad independent of its API id (the same ad is often re-posted)."""
     return (" ".join(sorted(tokens(p.title))), p.company.lower().strip(), p.location.lower().strip())
+
+
+def pay_fingerprint(p: Posting) -> tuple | None:
+    """The same ad cross-posted under different company names (agency vs. brand name) keeps its
+    exact stated salary. Same title words + location + exact stated pay range = one ad.
+    Postings without a stated (non-estimated) range are never merged by this rule."""
+    if p.salary_is_predicted or p.salary_min is None or p.salary_max is None:
+        return None
+    return (" ".join(sorted(tokens(p.title))), p.location.lower().strip(), p.salary_min, p.salary_max)

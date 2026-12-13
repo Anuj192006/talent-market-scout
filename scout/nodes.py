@@ -14,7 +14,7 @@ from . import analysis, fx, llm, memory, prompts
 from .brief import BriefNarrative, add_conversion, assemble_brief, facts_for_prompt
 from .config import settings
 from .facts import build_facts
-from .matching import fingerprint, title_matches
+from .matching import fingerprint, pay_fingerprint, title_matches
 from .models import ADZUNA_COUNTRIES, QA, HiringRequest, IntakeAssessment, Posting, SearchPlan
 from .render import render_markdown
 from .state import BatchTask, ScoutContext, ScoutState
@@ -224,14 +224,24 @@ def route_after_fetch_agent(state: ScoutState) -> str:
 
 
 def collect(state: ScoutState) -> dict:
-    """Deduplicate everything fetched so far: by API id, then by (title, company, location)."""
+    """Deduplicate everything fetched so far: by API id, then by (title, company, location),
+    then by (title, location, exact stated pay) for ads cross-posted under another company name."""
     unique: dict[tuple, Posting] = {}
     seen_ids: set[str] = set()
+    seen_pay: set[tuple] = set()
     for p in state.get("raw_postings", []):
         if p.id in seen_ids:
             continue
         seen_ids.add(p.id)
-        unique.setdefault(fingerprint(p), p)  # the same ad re-posted under a new id
+        key = fingerprint(p)
+        if key in unique:
+            continue  # the same ad re-posted under a new id
+        pay = pay_fingerprint(p)
+        if pay is not None and pay in seen_pay:
+            continue
+        if pay is not None:
+            seen_pay.add(pay)
+        unique[key] = p
     postings = list(unique.values())
 
     plan = state["search_plan"]
