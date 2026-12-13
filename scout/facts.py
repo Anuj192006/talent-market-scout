@@ -14,7 +14,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel
 
-from .models import AnalysedPosting, BatchResult, FetchRecord, HiringRequest, Posting, SearchPlan, SkillCheck
+from .models import ADZUNA_COUNTRIES, AnalysedPosting, BatchResult, FetchRecord, HiringRequest, Posting, SearchPlan, SkillCheck
 from .analysis import measurement_base
 from .salary import SalaryStats, salary_stats
 from .skills import SOFT_SKILLS
@@ -173,7 +173,9 @@ def build_facts(
     now: Optional[datetime] = None,
 ) -> MarketFacts:
     now = now or datetime.now(timezone.utc)
-    currency = request.currency or "USD"
+    # Salaries are always computed in the currency the postings are paid in; the user's display
+    # currency (request.currency) is applied later as a labelled conversion of the band.
+    currency = ADZUNA_COUNTRIES.get(request.country_code or "", ("", request.currency or "USD"))[1]
     window = plan.max_days_old if plan else 30
     searched_where = plan.where if plan else request.location
     by_id = {p.id: p for p in postings}

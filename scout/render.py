@@ -34,6 +34,11 @@ def render_markdown(b: MarketBrief) -> str:
         sb = r.salary_band
         out.append(f"- **Salary band:** {fmt_money(sb.low, sb.currency)} to {fmt_money(sb.high, sb.currency)} "
                    f"a year, median {fmt_money(sb.median, sb.currency)} ({sb.basis})")
+        if sb.converted:
+            c = sb.converted
+            out.append(f"  - In {c.currency}: about {fmt_money(c.low, c.currency)} to {fmt_money(c.high, c.currency)}, "
+                       f"median {fmt_money(c.median, c.currency)} (1 {sb.currency} = {c.rate:g} {c.currency}, "
+                       f"{c.source}, {c.rate_date})")
     else:
         out.append("- **Salary band:** not enough postings state a salary to recommend one")
     out.append(f"- **Lead the job description with:** {', '.join(r.lead_skills) or 'n/a'} ({r.skills_basis})")

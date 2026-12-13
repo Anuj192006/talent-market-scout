@@ -2,6 +2,7 @@
 
     python -m scout.cli "Data Analyst, Bangalore"
     python -m scout.cli "Engineer, Texas" --yes      # auto-approve the search plan
+    python -m scout.cli "Engineer, Texas" --yes --answers "Software engineer, Austin only"
 
 The graph pauses with ``interrupt()``; this loop shows the question, reads the answer and
 resumes the same thread with ``Command(resume=answer)``.
@@ -18,6 +19,8 @@ from pathlib import Path
 from langgraph.types import Command
 
 from .graph import build_graph
+from .memory import open_store
+from .state import ScoutContext
 
 
 def _ask_clarifications(payload: dict) -> list[str]:
@@ -51,14 +54,18 @@ def _ask_plan_approval(payload: dict) -> dict:
     return {"action": "edit", "plan": edits}
 
 
-def run(request: str, auto_approve: bool = False, thread_id: str | None = None) -> dict:
-    graph = build_graph()
+def run(request: str, auto_approve: bool = False, thread_id: str | None = None,
+        user_id: str = "local", answers: str | None = None) -> dict:
+    """Run one request to the end. ``answers`` (optional) replies to clarifying questions
+    without prompting, for scripted runs; the questions are still printed and recorded."""
+    graph = build_graph(store=open_store())
     config = {"configurable": {"thread_id": thread_id or str(uuid.uuid4())}}
+    context = ScoutContext(user_id=user_id)
     payload: object = {"raw_request": request, "auto_approve_plan": auto_approve}
 
     while True:
         interrupted = None
-        for update in graph.stream(payload, config, stream_mode="updates"):
+        for update in graph.stream(payload, config, context=context, stream_mode="updates"):
             for node, _ in update.items():
                 if node == "__interrupt__":
                     interrupted = update["__interrupt__"][0].value
@@ -67,7 +74,12 @@ def run(request: str, auto_approve: bool = False, thread_id: str | None = None) 
         if interrupted is None:
             break
         if interrupted["kind"] == "clarify":
-            payload = Command(resume=_ask_clarifications(interrupted))
+            if answers:
+                print("\nThe agent asked:\n" + "\n".join(f"  - {q}" for q in interrupted["questions"]))
+                print(f"Answering: {answers}")
+                payload, answers = Command(resume=answers), None  # one scripted reply, then ask
+            else:
+                payload = Command(resume=_ask_clarifications(interrupted))
         else:
             payload = Command(resume=_ask_plan_approval(interrupted))
 
@@ -91,13 +103,16 @@ def main() -> None:
     parser.add_argument("request", help='e.g. "Data Analyst, Bangalore"')
     parser.add_argument("--yes", action="store_true", help="auto-approve the search plan")
     parser.add_argument("--thread", help="thread id (defaults to a new one)")
+    parser.add_argument("--user", default="local", help="user id for remembered preferences (default: local)")
+    parser.add_argument("--answers", help="reply to clarifying questions without prompting (one text for all)")
     parser.add_argument("--out", type=Path, help="folder to save brief.json / brief.md / questions.json")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
                         format="%(levelname)s %(name)s: %(message)s")
-    state = run(args.request, auto_approve=args.yes, thread_id=args.thread)
+    state = run(args.request, auto_approve=args.yes, thread_id=args.thread, user_id=args.user,
+                answers=args.answers)
     print("\n" + state.get("brief_markdown", "(no output)"))
     if args.out:
         save_outputs(state, args.out)

@@ -7,6 +7,7 @@ branches); every other field is simply overwritten by the last node that returns
 from __future__ import annotations
 
 import operator
+from dataclasses import dataclass
 from typing import Annotated, Optional, TypedDict
 
 from langchain_core.messages import AnyMessage
@@ -62,3 +63,11 @@ class BatchTask(TypedDict):
     location: str
     variants: list[str]
     model: Optional[str]
+
+
+@dataclass
+class ScoutContext:
+    """Per-run context (not state): who is running the agent. Nodes read it via ``runtime.context``;
+    it keys the long-term memory in the Store, so preferences follow the user across threads."""
+
+    user_id: str = "local"

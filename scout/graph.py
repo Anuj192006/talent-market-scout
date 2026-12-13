@@ -23,7 +23,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
 
 from . import brief, facts, models, nodes, salary
-from .state import ScoutState
+from .state import ScoutContext, ScoutState
 from .tools import search_jobs
 
 # Our Pydantic models live in the state, so the checkpointer must be allowed to restore them.
@@ -33,7 +33,7 @@ SERDE = JsonPlusSerializer(
         models.SearchPlan, models.Posting, models.FetchRecord, models.PostingAnalysis,
         models.BatchAnalysis, models.AnalysedPosting, models.BatchResult, models.SkillCheck,
         facts.Fact, facts.SkillCount, facts.Recency, facts.OutlookSignals, facts.Outlook, facts.MarketFacts,
-        salary.SalaryStats, brief.Insight, brief.SalaryBand, brief.Recommendations, brief.HiringOutlook,
+        salary.SalaryStats, brief.Insight, brief.ConvertedPay, brief.SalaryBand, brief.Recommendations, brief.HiringOutlook,
         brief.EvidencePosting, brief.RunNotes, brief.MarketBrief,
     ]
 )
@@ -44,7 +44,10 @@ def default_checkpointer() -> InMemorySaver:
 
 
 def build_graph(checkpointer=None, store=None):
-    g = StateGraph(ScoutState)
+    """``checkpointer`` holds each run's state (short-term); ``store`` holds user preferences
+    across runs (long-term, optional: without one the agent simply remembers nothing)."""
+    # context_schema: per-run data that is not state (the user id that keys long-term memory).
+    g = StateGraph(ScoutState, context_schema=ScoutContext)
 
     g.add_node("intake", nodes.intake)
     g.add_node("clarify", nodes.clarify)
@@ -72,7 +75,6 @@ def build_graph(checkpointer=None, store=None):
     # Decision 2: enough postings, or broaden and fetch again (max 2 retries).
     g.add_conditional_edges("collect", nodes.route_after_collect, ["broaden", "prepare_analysis"])
     g.add_edge("broaden", "fetch_agent")
-    # Fan-out: one parallel analyse_batch branch per batch (Send API); fan-in at aggregate.
     # Fan-out: LLM batches and the skill measurement run side by side; aggregate waits for all.
     g.add_conditional_edges("prepare_analysis", nodes.dispatch_batches,
                             ["analyse_batch", "measure_skills", "aggregate"])

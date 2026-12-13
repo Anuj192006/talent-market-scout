@@ -49,7 +49,11 @@ class HiringRequest(BaseModel):
     )
     seniority: Seniority = Field(default="any", description="Seniority level if stated or answered, else 'any'.")
     work_mode: WorkMode = Field(default="any", description="Remote / hybrid / onsite if stated, else 'any'.")
-    currency: Optional[str] = Field(default=None, description="ISO currency for pay figures if the user asked for one.")
+    currency: Optional[str] = Field(
+        default=None,
+        description="ISO currency code ONLY if the user explicitly asked to see pay in a currency "
+                    "(e.g. 'salaries in USD'); otherwise null.",
+    )
 
 
 class IntakeAssessment(BaseModel):

@@ -6,11 +6,14 @@ import pytest
 from langchain_core.messages import AIMessage
 from langgraph.types import Command
 
-from scout import jobs_api, llm, tools
+from langgraph.store.memory import InMemoryStore
+
+from scout import fx, jobs_api, llm, memory, tools
 from scout.config import settings
 from scout.graph import build_graph
 from scout.jobs_api import JobsAPIError, SearchResult
 from scout.brief import BriefNarrative
+from scout.state import ScoutContext
 from scout.models import BatchAnalysis, HiringRequest, IntakeAssessment, Posting, PostingAnalysis, SearchPlan
 
 
@@ -33,7 +36,8 @@ def fake_llm(monkeypatch):
             return IntakeAssessment(
                 request=HiringRequest(role="Software Engineer" if "Texas" in text else "Data Analyst",
                                       location="Austin" if "Texas" in text else "Bangalore",
-                                      country_code="us" if "Texas" in text else "in"),
+                                      country_code="us" if "Texas" in text else "in",
+                                      currency="USD" if "USD" in text else None),
                 is_clear=not vague,
                 questions=["Which kind of engineer?", "Which city?"] if vague else [],
             )
@@ -207,3 +211,73 @@ def test_skill_measurement_degrades_when_api_budget_is_gone(fake_llm, monkeypatc
     assert len(state["skill_checks"]) == 1  # stopped after the first refusal
     assert all(k.method == "snippets" for k in state["facts"].skills)  # fell back to snippet counts
     assert any("Stopped measuring skills" in w for w in state["brief"].run_notes.warnings)
+
+
+# ---------------------------------------------------------------- long-term memory (Store)
+def paid_postings(monkeypatch):
+    """60 Bangalore postings that state an annual salary of INR 10-14 lakh."""
+    def search(what, where, country_code, max_days_old=30, page=1, title_only=True):
+        ps = make_postings(60)
+        for p in ps:
+            p.salary_min, p.salary_max, p.salary_is_predicted = 1_000_000, 1_400_000, False
+        return SearchResult(ps, 60, False)
+
+    monkeypatch.setattr(tools, "search_adzuna", search)
+
+
+def test_store_remembers_currency_across_threads_and_keeps_users_apart(fake_llm, monkeypatch):
+    paid_postings(monkeypatch)
+    monkeypatch.setattr(fx, "get_rate", lambda base, quote: fx.FxRate(base, quote, 0.012, "2026-12-11"))
+    store = InMemoryStore()
+    graph = build_graph(store=store)
+    asha = ScoutContext(user_id="asha")
+
+    first = graph.invoke({"raw_request": "Data Analyst, Bangalore, salaries in USD", "auto_approve_plan": True},
+                         new_config(), context=asha)
+    assert memory.get_preferences(store, "asha") == {"currency": "USD"}
+    assert any("Saved USD" in a for a in first["assumptions"])
+
+    # New thread: the checkpointer starts empty, but the Store still knows the preference.
+    second = graph.invoke({"raw_request": "Data Analyst, Bangalore", "auto_approve_plan": True},
+                          new_config(), context=asha)
+    assert second["request"].currency == "USD"
+    band = second["brief"].recommendations.salary_band
+    assert band.currency == "INR" and band.median == 1_200_000  # computed in the market's currency
+    assert (band.converted.currency, band.converted.median) == ("USD", 14_400)  # shown converted
+    assert "In USD" in second["brief_markdown"]
+    assert len(memory.recent_runs(store, "asha")) == 2
+
+    # Another user has no preference: local currency, no conversion.
+    other = graph.invoke({"raw_request": "Data Analyst, Bangalore", "auto_approve_plan": True},
+                         new_config(), context=ScoutContext(user_id="ben"))
+    assert other["request"].currency == "INR"
+    assert other["brief"].recommendations.salary_band.converted is None
+
+
+def test_currency_invented_by_the_llm_is_not_saved(fake_llm, monkeypatch):
+    fake_search(monkeypatch, 60)
+    real = llm.structured
+
+    def eager(schema, messages, max_tokens=0, **kwargs):
+        out = real(schema, messages, max_tokens, **kwargs)
+        if schema is IntakeAssessment:
+            out.request.currency = "EUR"  # the user never mentioned euros
+        return out
+
+    monkeypatch.setattr(llm, "structured", eager)
+    store = InMemoryStore()
+    state = build_graph(store=store).invoke({"raw_request": "Data Analyst, Bangalore", "auto_approve_plan": True},
+                                            new_config(), context=ScoutContext(user_id="asha"))
+    assert state["request"].currency == "INR"
+    assert memory.get_preferences(store, "asha") == {}
+
+
+@pytest.mark.parametrize("text,code,expected", [
+    ("Data Analyst, Bangalore, salaries in USD", "USD", True),
+    ("pay in ₹ please", "INR", True),
+    ("Sales roles across Europe", "EUR", False),
+    ("Brand Manager, Cape Town", "ZAR", False),
+    ("Engineer, London, in pounds", "GBP", True),
+])
+def test_currency_mentioned(text, code, expected):
+    assert memory.currency_mentioned(text, code) is expected

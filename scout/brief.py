@@ -45,13 +45,26 @@ class Insight(BaseModel):
     evidence_ids: list[str]  # the Adzuna ids of those postings
 
 
-class SalaryBand(BaseModel):
+class ConvertedPay(BaseModel):
+    """The band shown in the user's preferred currency: a display aid, not a market figure."""
+
     currency: str
+    low: int
+    high: int
+    median: int
+    rate: float  # 1 unit of the band's currency in ``currency``
+    rate_date: str
+    source: str
+
+
+class SalaryBand(BaseModel):
+    currency: str  # the currency the postings pay in; every figure is computed in it
     period: Literal["year"] = "year"
     low: int
     high: int
     median: int
     basis: str
+    converted: Optional[ConvertedPay] = None  # set when the user prefers another currency
 
 
 class Recommendations(BaseModel):
@@ -242,6 +255,17 @@ def assemble_brief(
             generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         ),
         evidence=evidence,
+    )
+
+
+def add_conversion(brief: MarketBrief, rate) -> None:
+    """Add the salary band in another currency (``rate`` is an ``fx.FxRate``)."""
+    band = brief.recommendations.salary_band
+    if band is None or rate is None or rate.base != band.currency:
+        return
+    band.converted = ConvertedPay(
+        currency=rate.quote, low=_round_band(band.low * rate.rate), high=_round_band(band.high * rate.rate),
+        median=_round_band(band.median * rate.rate), rate=rate.rate, rate_date=rate.date, source=rate.source,
     )
 
 

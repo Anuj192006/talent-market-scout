@@ -5,17 +5,19 @@ from __future__ import annotations
 import logging
 
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
+from langgraph.runtime import Runtime
 from langgraph.types import Send, interrupt
 
-from . import analysis, llm, prompts
-from .brief import BriefNarrative, assemble_brief, facts_for_prompt
+from . import analysis, fx, llm, memory, prompts
+from .brief import BriefNarrative, add_conversion, assemble_brief, facts_for_prompt
 from .config import settings
 from .facts import build_facts
 from .matching import fingerprint, title_matches
 from .models import ADZUNA_COUNTRIES, QA, HiringRequest, IntakeAssessment, Posting, SearchPlan
 from .render import render_markdown
-from .state import BatchTask, ScoutState
+from .state import BatchTask, ScoutContext, ScoutState
 from .tools import search_jobs
 
 log = logging.getLogger(__name__)
@@ -25,7 +27,7 @@ MAX_FETCH_TURNS = 6  # the per-run API call cap still bounds the total
 
 
 # ============================================================================ 1. intake
-def intake(state: ScoutState) -> dict:
+def intake(state: ScoutState, runtime: Runtime[ScoutContext]) -> dict:
     """Interpret the request (plus any answers so far) and decide whether we must ask."""
     qa = state.get("qa_log", [])
     rounds = state.get("clarification_rounds", 0)
@@ -60,10 +62,47 @@ def intake(state: ScoutState) -> dict:
         result.assumptions.append("The request looked ambiguous but no useful question could be formed.")
     if rounds >= settings.max_clarification_rounds:
         questions = []  # hard stop: never pause more than twice
-    if request.currency is None and request.country_code in ADZUNA_COUNTRIES:
-        request.currency = ADZUNA_COUNTRIES[request.country_code][1]
+    user_text = " ".join([state["raw_request"]] + [x.answer for x in qa])
+    assumptions = result.assumptions + _apply_currency_preference(request, user_text, runtime)
 
-    return {"request": request, "pending_questions": questions, "assumptions": result.assumptions}
+    return {"request": request, "pending_questions": questions, "assumptions": assumptions}
+
+
+def _memory(runtime: Runtime[ScoutContext] | None):
+    """The long-term store and the user it is keyed by (None if the graph runs without a store)."""
+    if runtime is None:
+        return None, "local"
+    return runtime.store, getattr(runtime.context, "user_id", None) or "local"
+
+
+def _apply_currency_preference(request: HiringRequest, user_text: str, runtime: Runtime[ScoutContext]) -> list[str]:
+    """Long-term memory (LangGraph Store): remember the currency the user asks for, reuse it later.
+
+    - The user asked for a currency in this request -> use it and save it as their preference.
+    - They did not, but a preference is saved from an earlier run -> use the saved one.
+    - Neither -> the local currency of the market.
+    The LLM proposes ``request.currency``; it is accepted only if the user's own words name it.
+    """
+    store, user_id = _memory(runtime)
+    local = ADZUNA_COUNTRIES.get(request.country_code or "", (None, None))[1]
+    asked = (request.currency or "").upper()
+    if asked not in memory.CURRENCIES or not memory.currency_mentioned(user_text, asked):
+        asked = ""
+    saved = memory.get_preferences(store, user_id).get("currency")
+
+    notes = []
+    if asked:
+        request.currency = asked
+        if store is not None and saved != asked:
+            memory.save_preferences(store, user_id, currency=asked)
+            notes.append(f"Saved {asked} as your preferred currency for future runs.")
+    elif saved:
+        request.currency = saved
+        if saved != local:
+            notes.append(f"Pay is also shown in {saved}, the currency you asked for in an earlier run.")
+    else:
+        request.currency = local
+    return notes
 
 
 def route_after_intake(state: ScoutState) -> str:
@@ -305,7 +344,7 @@ def aggregate(state: ScoutState) -> dict:
 
 
 # ============================================================================ 6. brief
-def write_brief(state: ScoutState) -> dict:
+def write_brief(state: ScoutState, config: RunnableConfig, runtime: Runtime[ScoutContext]) -> dict:
     """LLM writes the wording; Python assembles the brief and checks every number."""
     facts = state["facts"]
     narrative = None
@@ -328,4 +367,22 @@ def write_brief(state: ScoutState) -> dict:
         state.get("assumptions", []), state.get("search_plan"), state.get("fetch_attempt", 0) + 1,
         state.get("fetch_log", []), [p for p in state.get("postings", []) if p.id in relevant_ids], warnings,
     )
+
+    # Display extra: the salary band in the user's preferred currency, if it differs.
+    band, wanted = brief.recommendations.salary_band, (state["request"].currency or "")
+    if band and wanted and wanted != band.currency:
+        rate = fx.get_rate(band.currency, wanted)
+        if rate:
+            add_conversion(brief, rate)
+        else:
+            brief.run_notes.warnings.append(f"No exchange rate was available, so pay is shown in {band.currency} only.")
+
+    # Long-term memory: remember this run in the user's history.
+    store, user_id = _memory(runtime)
+    if store is not None:
+        memory.record_run(store, user_id, config["configurable"]["thread_id"], {
+            "request": state["raw_request"], "role": brief.role, "location": brief.location,
+            "outlook": brief.hiring_outlook.rating, "relevant_postings": brief.run_notes.relevant_postings,
+            "at": brief.run_notes.generated_at,
+        })
     return {"brief": brief, "brief_markdown": render_markdown(brief)}

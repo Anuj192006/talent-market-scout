@@ -16,8 +16,9 @@ mix unrelated markets or mislead the client:
 - The country is not covered by the database. Covered countries: {_COUNTRIES}.
 
 Do NOT ask about anything with a sensible default: seniority defaults to "any", work mode to "any",
-currency to the local currency of the country. Never ask more than 3 questions; make each answerable
-in a few words and offer example options inside the question.
+currency to null (pay is reported in the local currency; set a currency only if the user asked for
+one). Never ask more than 3 questions; make each answerable in a few words and offer example
+options inside the question.
 
 If earlier questions were already answered, use the answers. If an answer is vague ("not sure",
 "any", "whatever"), do not ask the same thing again: pick the most common interpretation and record
