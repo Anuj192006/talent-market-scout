@@ -16,7 +16,7 @@ from collections import Counter
 
 from . import jobs_api, llm, prompts
 from .config import settings
-from .matching import title_matches
+from .matching import is_exact_title, title_matches
 from .models import AnalysedPosting, BatchAnalysis, BatchResult, FetchRecord, Posting, SearchPlan, SkillCheck
 from .skills import SOFT_SKILLS, UNMEASURABLE, extract_skills, normalize_skill, normalize_skills
 
@@ -92,17 +92,22 @@ def analyse_batch(batch_id: int, postings: list[Posting], role: str, location: s
         error = str(exc)[:300]
         log.warning("Batch %d fell back to rules: %s", batch_id, error)
 
-    analysed, fallbacks = [], 0
+    analysed, fallbacks, overridden = [], 0, 0
     for ref, p in refs.items():
         a = by_ref.get(ref)
         if a is None:
             analysed.append(fallback_analysis(p, variants))
             fallbacks += 1
-        else:
-            analysed.append(AnalysedPosting(id=p.id, relevant=a.relevant, seniority=normalize_seniority(a.seniority),
-                                            skills=normalize_skills(a.skills)))
+            continue
+        relevant = a.relevant
+        if not relevant and is_exact_title(p.title, variants):
+            # Safety net: the title IS the role. The model only sees a truncated snippet; the
+            # employer's own title is stronger evidence. Counted and reported in data quality.
+            relevant, overridden = True, overridden + 1
+        analysed.append(AnalysedPosting(id=p.id, relevant=relevant, seniority=normalize_seniority(a.seniority),
+                                        skills=normalize_skills(a.skills)))
     return BatchResult(batch_id=batch_id, model=model if not error else None,
-                       postings=analysed, fallback_count=fallbacks, error=error)
+                       postings=analysed, fallback_count=fallbacks, overridden=overridden, error=error)
 
 
 # ----------------------------------------------------------------------------- skill measurement

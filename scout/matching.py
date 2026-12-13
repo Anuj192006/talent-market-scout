@@ -27,9 +27,27 @@ def title_matches(title: str, variants: list[str]) -> bool:
     return any(tokens(v) and tokens(v) <= words for v in variants)
 
 
+def is_exact_title(title: str, variants: list[str]) -> bool:
+    """True if the title IS one of the variants, give or take seniority words and levels:
+    "Sr. Data Analyst" and "Data Analyst II" are exactly "Data Analyst"; "Data Management
+    Analyst" is not."""
+    words = tokens(title)
+    return any(tokens(v) and tokens(v) == words for v in variants)
+
+
+# Spellings of the same seniority, so "Sr. Data Analyst" and "Senior Data Analyst" match.
+_SYNONYMS = {"sr": "senior", "jr": "junior", "snr": "senior"}
+
+
+def _title_key(title: str) -> str:
+    """Title words in order-free form. Unlike ``tokens`` it KEEPS seniority words: a company
+    hiring a "Data Analyst" and a "Senior Data Analyst" has two jobs, not one."""
+    return " ".join(sorted({_SYNONYMS.get(w, w) for w in _WORD.findall(title.lower())}))
+
+
 def fingerprint(p: Posting) -> tuple[str, str, str]:
     """Identity of an ad independent of its API id (the same ad is often re-posted)."""
-    return (" ".join(sorted(tokens(p.title))), p.company.lower().strip(), p.location.lower().strip())
+    return (_title_key(p.title), p.company.lower().strip(), p.location.lower().strip())
 
 
 def pay_fingerprint(p: Posting) -> tuple | None:
@@ -38,4 +56,4 @@ def pay_fingerprint(p: Posting) -> tuple | None:
     Postings without a stated (non-estimated) range are never merged by this rule."""
     if p.salary_is_predicted or p.salary_min is None or p.salary_max is None:
         return None
-    return (" ".join(sorted(tokens(p.title))), p.location.lower().strip(), p.salary_min, p.salary_max)
+    return (_title_key(p.title), p.location.lower().strip(), p.salary_min, p.salary_max)

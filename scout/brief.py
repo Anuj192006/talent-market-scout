@@ -152,6 +152,21 @@ def untraceable(text: str, allowed: set[float]) -> list[float]:
     return bad
 
 
+# Qualitative words the model may only use when the computed demand level supports them.
+_SAYS_HIGH = re.compile(r"\b(?:high|strong|robust|booming|hot)\s+(?:hiring\s+)?demand\b|"
+                        r"\bdemand\s+(?:is|remains)\s+(?:very\s+)?(?:high|strong|robust)\b|\bvery active\b", re.I)
+_SAYS_LOW = re.compile(r"\b(?:low|weak|limited)\s+(?:hiring\s+)?demand\b|\bdemand\s+(?:is|remains)\s+(?:low|weak)\b|"
+                       r"\bfew openings\b", re.I)
+
+
+def contradicts_demand(text: str, facts: MarketFacts) -> bool:
+    """True if ``text`` describes demand differently from the computed demand level."""
+    level = facts.outlook.signals.demand_level
+    if level in ("low", "medium") and _SAYS_HIGH.search(text):
+        return True
+    return level == "high" and bool(_SAYS_LOW.search(text))
+
+
 # ============================================================ templates (also the LLM-free path)
 def template_summary(f: MarketFacts) -> str:
     if not f.relevant:
@@ -192,9 +207,11 @@ def assemble_brief(
     for fact in facts.facts:
         text = wording.get(fact.id, "").strip()
         bad = untraceable(text, allowed) if text else []
-        if not text or bad:
+        if not text or bad or contradicts_demand(text, facts):
             if bad:
                 warnings.append(f"Insight '{fact.id}': model wording had untraceable numbers {bad}; used the computed statement.")
+            elif text:
+                warnings.append(f"Insight '{fact.id}': model wording contradicted the computed demand level; used the computed statement.")
             text = fact.statement
         insights.append(Insight(id=fact.id, category=fact.category, finding=text, confidence=fact.confidence,
                                 confidence_reason=fact.confidence_reason, postings=fact.evidence_count,
@@ -204,6 +221,10 @@ def assemble_brief(
     if not summary or untraceable(summary, allowed) or summary.count(". ") > 3:
         if summary:
             warnings.append("Summary from the model failed the number check; used the computed summary.")
+        summary = template_summary(facts)
+    elif contradicts_demand(summary, facts):
+        warnings.append(f"Summary from the model described demand differently from the computed level "
+                        f"({facts.outlook.signals.demand_level}); used the computed summary.")
         summary = template_summary(facts)
 
     # Recommendations: title from what employers actually use; band and skills from the facts.

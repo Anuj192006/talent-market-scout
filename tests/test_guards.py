@@ -37,7 +37,7 @@ def test_title_matches(title, expected):
     assert title_matches(title, ["Data Analyst"]) is expected
 
 
-def test_fingerprint_ignores_seniority_words_and_case():
+def test_fingerprint_ignores_case_and_spacing():
     a = Posting(id="1", title="Senior Data Analyst", company="Acme", location="Pune")
-    b = Posting(id="2", title="data analyst", company="ACME ", location="pune")
+    b = Posting(id="2", title="senior  data analyst", company="ACME ", location="pune")
     assert fingerprint(a) == fingerprint(b)

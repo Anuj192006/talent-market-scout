@@ -109,6 +109,26 @@ def test_invented_numbers_are_replaced_by_computed_statement():
     assert any("untraceable" in w for w in brief.run_notes.warnings)
 
 
+def test_wording_that_contradicts_the_demand_level_is_replaced():
+    from scout.brief import contradicts_demand
+
+    facts = build(60, salaried=25)
+    facts.outlook.signals.demand_level = "low"
+    assert contradicts_demand("Demand is high for this role.", facts)
+    assert contradicts_demand("A very active market with strong demand for SQL.", facts)
+    assert not contradicts_demand("Openings are relatively few.", facts)
+
+    narrative = BriefNarrative(summary="Demand is high in Bangalore.", insights=[], recommended_title="Data Analyst")
+    req = HiringRequest(role="Data Analyst", location="Bangalore", country_code="in", currency="INR")
+    brief = assemble_brief(facts, narrative, "Data Analyst, Bangalore", req, [], [], None, 1, [], [], [])
+    assert "Demand is high" not in brief.summary
+    assert any("described demand differently" in w for w in brief.run_notes.warnings)
+
+    facts.outlook.signals.demand_level = "high"
+    assert contradicts_demand("There are few openings.", facts)
+    assert not contradicts_demand("Demand is high.", facts)
+
+
 def test_unrelated_period_words_are_ignored():
     # "9 hours a day" must not turn an annual 1.6M into a daily rate
     p = post(1, lo=1_200_000, hi=2_000_000, desc="Work 9 hours a day in a hybrid setup")
@@ -157,3 +177,33 @@ def test_cross_posted_ad_with_identical_pay_is_one_posting():
     c = a.model_copy(update={"id": "3", "salary_is_predicted": True})  # estimates never merge
     assert pay_fingerprint(a) == pay_fingerprint(b)
     assert pay_fingerprint(c) is None
+
+
+def test_llm_cannot_reject_a_posting_titled_exactly_as_the_role(monkeypatch):
+    from scout import analysis, llm
+    from scout.matching import is_exact_title
+    from scout.models import BatchAnalysis, Posting, PostingAnalysis
+
+    assert is_exact_title("Sr. Data Analyst", ["Data Analyst"])
+    assert is_exact_title("Data Analyst II", ["Data Analyst"])
+    assert not is_exact_title("Data Management Analyst", ["Data Analyst"])
+
+    postings = [Posting(id="1", title="Data Analyst", company="A", location="X"),
+                Posting(id="2", title="Data Governance Analyst", company="B", location="X")]
+    monkeypatch.setattr(llm, "structured", lambda *a, **k: BatchAnalysis(postings=[
+        PostingAnalysis(ref="p1", relevant=False, seniority="mid", skills=[]),
+        PostingAnalysis(ref="p2", relevant=False, seniority="mid", skills=[])]))
+    result = analysis.analyse_batch(0, postings, "Data Analyst", "X", ["Data Analyst"], None)
+    assert [a.relevant for a in result.postings] == [True, False]
+    assert result.overridden == 1
+
+
+def test_dedupe_keeps_different_seniorities_at_one_company():
+    from scout.matching import fingerprint
+    from scout.models import Posting
+
+    junior = Posting(id="1", title="Data Analyst", company="Smiths", location="Bangalore")
+    senior = junior.model_copy(update={"id": "2", "title": "Senior Data Analyst"})
+    repost = junior.model_copy(update={"id": "3", "title": "Sr. Data Analyst"})
+    assert fingerprint(junior) != fingerprint(senior)
+    assert fingerprint(senior) == fingerprint(repost)

@@ -2,7 +2,7 @@
 
     python -m scout.cli "Data Analyst, Bangalore"
     python -m scout.cli "Engineer, Texas" --yes      # auto-approve the search plan
-    python -m scout.cli "Engineer, Texas" --yes --answers "Software engineer, Austin only"
+    python -m scout.cli "Engineer, Texas" --yes --answers "Software engineer | Austin only"
 
 The graph pauses with ``interrupt()``; this loop shows the question, reads the answer and
 resumes the same thread with ``Command(resume=answer)``.
@@ -77,7 +77,9 @@ def run(request: str, auto_approve: bool = False, thread_id: str | None = None,
             if answers:
                 print("\nThe agent asked:\n" + "\n".join(f"  - {q}" for q in interrupted["questions"]))
                 print(f"Answering: {answers}")
-                payload, answers = Command(resume=answers), None  # one scripted reply, then ask
+                # "a | b" answers question 1 and 2; plain text answers every question at once.
+                reply = [a.strip() for a in answers.split("|")] if "|" in answers else answers
+                payload, answers = Command(resume=reply), None  # one scripted reply, then ask
             else:
                 payload = Command(resume=_ask_clarifications(interrupted))
         else:
@@ -104,7 +106,8 @@ def main() -> None:
     parser.add_argument("--yes", action="store_true", help="auto-approve the search plan")
     parser.add_argument("--thread", help="thread id (defaults to a new one)")
     parser.add_argument("--user", default="local", help="user id for remembered preferences (default: local)")
-    parser.add_argument("--answers", help="reply to clarifying questions without prompting (one text for all)")
+    parser.add_argument("--answers", help="reply to clarifying questions without prompting: 'answer 1 | answer 2', "
+                             "or one text for all")
     parser.add_argument("--out", type=Path, help="folder to save brief.json / brief.md / questions.json")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()

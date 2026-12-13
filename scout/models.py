@@ -190,6 +190,7 @@ class BatchResult(BaseModel):
     model: Optional[str] = None
     postings: list[AnalysedPosting]
     fallback_count: int = 0  # postings the LLM skipped or could not analyse
+    overridden: int = 0  # titled exactly as the role, so kept although the LLM said irrelevant
     error: Optional[str] = None
 
 

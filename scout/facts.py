@@ -71,6 +71,10 @@ class OutlookSignals(BaseModel):
     distinct_employers: int
     employer_spread: Optional[float]
     senior_share: Optional[float]
+    # How weekly_new_postings was estimated (shown in the outlook reason).
+    market_size: Optional[int] = None  # ads with the main title in the window (Adzuna's count)
+    relevant_share: Optional[float] = None  # share of the analysed sample judged relevant
+    window_days: int = 30
 
 
 class Outlook(BaseModel):
@@ -196,6 +200,10 @@ def build_facts(
     if fallback_postings:
         quality.append(f"{fallback_postings} postings were analysed by rules because the language "
                        "model skipped them or was unavailable.")
+    overridden = sum(b.overridden for b in batches)
+    if overridden:
+        quality.append(f"{overridden} postings titled exactly as the role were kept as relevant although "
+                       "the language model judged them off-role from their snippet.")
     if not_analysed:
         quality.append(f"{not_analysed} lower-priority postings were fetched but not analysed (cap).")
 
@@ -257,7 +265,9 @@ def build_facts(
     signals = OutlookSignals(weekly_new_postings=round(weekly, 1) if weekly is not None else None,
                              demand_level=demand_level, distinct_employers=len(employers),
                              employer_spread=round(spread, 2) if spread is not None else None,
-                             senior_share=round(senior_share, 2) if senior_share is not None else None)
+                             senior_share=round(senior_share, 2) if senior_share is not None else None,
+                             market_size=market_size, relevant_share=round(precision, 2) if analyses else None,
+                             window_days=window)
     outlook = decide_outlook(signals)
 
     facts = _facts(request, n, len(postings), len(analyses), window, searched_where, market_size, rec,
@@ -287,8 +297,13 @@ def decide_outlook(s: OutlookSignals) -> Outlook:
     weekly = s.weekly_new_postings
     senior = s.senior_share or 0
     spread = s.employer_spread or 0
-    demand = (f"about {_per_week(weekly)} relevant postings a week ({s.demand_level} demand: high >= "
-              f"{DEMAND_HIGH_PER_WEEK}, medium >= {DEMAND_MEDIUM_PER_WEEK})") if weekly is not None else "unknown demand"
+    if weekly is None:
+        demand = "unknown demand"
+    else:
+        how = (f"; {fmt_int(s.market_size)} ads with the title in {s.window_days} days x {fmt_pct(s.relevant_share)} "
+               f"judged relevant") if s.market_size is not None and s.relevant_share is not None else ""
+        demand = (f"about {_per_week(weekly)} relevant ads a week on Adzuna ({s.demand_level} demand: high >= "
+                  f"{DEMAND_HIGH_PER_WEEK}, medium >= {DEMAND_MEDIUM_PER_WEEK}{how})")
 
     if s.demand_level == "high" and senior >= SENIOR_HEAVY:
         rating, why = "Hard to fill", f"{demand} and {fmt_pct(senior)} of postings ask for senior or lead experience"
