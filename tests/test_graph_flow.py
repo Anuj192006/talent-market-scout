@@ -281,3 +281,44 @@ def test_currency_invented_by_the_llm_is_not_saved(fake_llm, monkeypatch):
 ])
 def test_currency_mentioned(text, code, expected):
     assert memory.currency_mentioned(text, code) is expected
+
+
+# ---------------------------------------------------------------- edge cases
+def test_vague_answers_stop_after_two_rounds_of_questions(fake_llm, monkeypatch):
+    fake_search(monkeypatch, 60)
+    real = llm.structured
+
+    def never_clear(schema, messages, max_tokens=0, **kwargs):
+        out = real(schema, messages, max_tokens, **kwargs)
+        if schema is IntakeAssessment and "may not ask any more" not in str(messages[-1].content):
+            out.is_clear, out.questions = False, ["Which kind of engineer?"]
+        return out
+
+    monkeypatch.setattr(llm, "structured", never_clear)
+    graph, config = build_graph(), new_config()
+    _, paused = run(graph, {"raw_request": "Engineer, Texas", "auto_approve_plan": True}, config)
+    _, paused = run(graph, Command(resume="not sure"), config)
+    assert paused and paused[0].value["kind"] == "clarify"  # asked a second time
+    state, paused = run(graph, Command(resume="whatever"), config)
+    assert paused is None  # never a third pause: it assumes and finishes
+    assert state["clarification_rounds"] == 2
+    assert state["brief"] is not None
+
+
+def test_unsupported_country_is_explained_without_calling_the_api(fake_llm, monkeypatch):
+    counter = fake_search(monkeypatch, 60)
+    real = llm.structured
+
+    def lagos(schema, messages, max_tokens=0, **kwargs):
+        out = real(schema, messages, max_tokens, **kwargs)
+        if schema is IntakeAssessment:
+            out.request = HiringRequest(role="Nurse", location="Lagos", country_code=None)
+            out.is_clear, out.questions = True, []
+        return out
+
+    monkeypatch.setattr(llm, "structured", lagos)
+    graph, config = build_graph(), new_config()
+    state, paused = run(graph, {"raw_request": "Nurse, Lagos", "auto_approve_plan": True}, config)
+    assert paused is None
+    assert counter["calls"] == 0
+    assert "could not be mapped" in state["brief_markdown"]
