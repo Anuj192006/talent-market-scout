@@ -6,7 +6,7 @@ open, what they pay, which skills employers ask for, and how hard the role will 
 
 - **Sample runs:** [`samples/`](samples/) (a clear request and an ambiguous one)
 - **Write-up:** [`WRITEUP.md`](WRITEUP.md) (architecture, human-in-the-loop, failure modes, next steps)
-- **Live app:** see the link in the repository description (Streamlit Community Cloud)
+- **Live app:** https://talent-market-scout-pkp3wbqylvk6syqxgsbxvn.streamlit.app/ (Streamlit Community Cloud)
 
 The agent asks when a request is ambiguous, shows its search plan for approval before it fetches,
 searches the Adzuna jobs API through tool calling, analyses postings in parallel batches, and
