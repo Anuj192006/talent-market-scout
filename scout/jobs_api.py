@@ -11,6 +11,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -49,6 +50,14 @@ _daily = DailyCounter(settings.cache_dir / "usage.json", "adzuna", settings.adzu
 _cache = DiskCache(settings.cache_dir / "adzuna_cache.sqlite")
 
 
+def clean_url(url: str) -> str:
+    """Drop tracking parameters from an ad link. Adzuna puts our app id in ``utm_source``;
+    it must never reach a brief, the UI or the repo."""
+    parts = urlsplit(url)
+    query = [(k, v) for k, v in parse_qsl(parts.query) if not k.lower().startswith("utm_")]
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
 def _clean(text: str | None) -> str:
     return html.unescape(_TAG_RE.sub("", text or "")).strip()
 
@@ -73,7 +82,7 @@ def _to_posting(raw: dict, matched_query: str) -> Posting:
         contract_type=raw.get("contract_type"),
         category=(raw.get("category") or {}).get("label"),
         description=_clean(raw.get("description")),
-        url=raw.get("redirect_url") or "",
+        url=clean_url(raw.get("redirect_url") or ""),
         matched_query=matched_query,
     )
 

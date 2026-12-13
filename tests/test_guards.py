@@ -41,3 +41,11 @@ def test_fingerprint_ignores_case_and_spacing():
     a = Posting(id="1", title="Senior Data Analyst", company="Acme", location="Pune")
     b = Posting(id="2", title="senior  data analyst", company="ACME ", location="pune")
     assert fingerprint(a) == fingerprint(b)
+
+
+def test_ad_links_lose_tracking_parameters():
+    from scout.jobs_api import clean_url
+
+    url = "https://www.adzuna.in/details/6001461608?utm_medium=api&utm_source=abc123&se=x"
+    assert clean_url(url) == "https://www.adzuna.in/details/6001461608?se=x"
+    assert clean_url("https://www.adzuna.in/details/1?utm_source=abc") == "https://www.adzuna.in/details/1"
